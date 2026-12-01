@@ -21,6 +21,11 @@ on:
         type: choice
         options: [gcc, clang]
         default: gcc
+      modpost:
+        description: "section mismatch: strict = 中止; diagnose = 只告警并打印详情"
+        type: choice
+        options: [strict, diagnose]
+        default: strict
 
 permissions:
   contents: read
@@ -64,6 +69,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           KCOMMIT: ${{ steps.sha.outputs.full }}
           TOOLCHAIN: ${{ inputs.toolchain }}
+          MODPOST_MODE: ${{ inputs.modpost }}
         run: |
           chmod +x scripts/build.sh
           ./scripts/build.sh
@@ -76,6 +82,8 @@ jobs:
           cat artifacts/BUILDINFO.txt 2>/dev/null || true
           echo "===== 基线配置 vs 设备实测配置 ====="
           cat config_baseline_vs_device.txt 2>/dev/null | head -80 || true
+          echo "===== section mismatch ====="
+          cat section_mismatch.txt 2>/dev/null || true
 
       - name: Upload kernel image
         uses: actions/upload-artifact@v4
@@ -93,6 +101,8 @@ jobs:
           name: buildlog-${{ inputs.mode }}-${{ inputs.toolchain }}
           path: |
             build.log
+            compile.log
+            section_mismatch.txt
             config.baseline
             config_baseline_vs_device.txt
           if-no-files-found: warn

@@ -12,6 +12,10 @@ set -euo pipefail
 MODE="${MODE:-patched}"
 KCOMMIT="${KCOMMIT:-cd837a5094e81435562799451ee5d42590de10b2}"
 TOOLCHAIN="${TOOLCHAIN:-gcc}"
+# modpost 的 section mismatch 检查:
+#   strict   = 有 mismatch 就中止（默认，最保守）
+#   diagnose = 打印每一处 mismatch 详情并继续编译（仅用于定位，产物需人工审查后才可使用）
+MODPOST_MODE="${MODPOST_MODE:-strict}"
 JOBS="${JOBS:-$(nproc)}"
 REPO="${REPO:-https://github.com/zeelog/android_kernel_xiaomi_mido.git}"
 BRANCH="${BRANCH:-lineage-17.1}"
@@ -127,7 +131,17 @@ export KBUILD_BUILD_USER="droidspaces"
 export KBUILD_BUILD_HOST="ci"
 export KBUILD_BUILD_TIMESTAMP="$(date -u +'%Y-%m-%d %H:%M:%S UTC')"
 echo "--- 编译 Image.gz-dtb (-j$JOBS) ---"
-make -C "$SRC" O="$OUT" ARCH=arm64 -j"$JOBS" Image.gz-dtb
+MODPOST_ARGS=()
+if [ "$MODPOST_MODE" = "diagnose" ]; then
+  echo "!! MODPOST_MODE=diagnose: section mismatch 只告警不中止，并打印逐条详情"
+  MODPOST_ARGS=(CONFIG_DEBUG_SECTION_MISMATCH=y CONFIG_NO_ERROR_ON_MISMATCH=y KBUILD_MODPOST_WARN=1)
+fi
+make -C "$SRC" O="$OUT" ARCH=arm64 -j"$JOBS" Image.gz-dtb "${MODPOST_ARGS[@]}" 2>&1 | tee "$WORK/compile.log"
+# 把 modpost 的 mismatch 明细单独汇总，方便逐条审查
+grep -nE 'WARNING:.*[Ss]ection mismatch|Section mismatch in reference' "$WORK/compile.log" \
+  > "$WORK/section_mismatch.txt" 2>/dev/null || true
+echo "--- section mismatch 条目数: $(wc -l < "$WORK/section_mismatch.txt" 2>/dev/null || echo 0) ---"
+cat "$WORK/section_mismatch.txt" 2>/dev/null || true
 
 # ---------- 7. 产物 ----------
 IMG="$OUT/arch/arm64/boot/Image.gz-dtb"
@@ -136,6 +150,7 @@ mkdir -p "$WORK/artifacts"
 cp "$IMG" "$WORK/artifacts/Image.gz-dtb"
 cp "$WORK/config.baseline" "$WORK/artifacts/config.baseline"
 cp "$WORK/config.final" "$WORK/artifacts/config.final"
+cp "$WORK/section_mismatch.txt" "$WORK/artifacts/section_mismatch.txt" 2>/dev/null || true
 {
   echo "mode=$MODE"
   echo "source_commit=$SRC_SHA"

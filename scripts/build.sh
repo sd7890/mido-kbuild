@@ -45,20 +45,25 @@ SRC_SHA=$(git -C "$SRC" rev-parse HEAD)
 echo "source commit = $SRC_SHA"
 git -C "$SRC" log -1 --format='  %H%n  %ad%n  %s' --date=iso
 
-# ---------- 1.5 内核补丁（仅 patched 模式）----------
-# baseline 保持源码原样，用来单独验证「工具链 + 源码」能否产出可启动镜像；
-# 补丁只在 patched 模式叠加，便于出问题时二分定位。
-if [ "$MODE" = "patched" ]; then
-  echo "--- 应用内核补丁 ---"
-  for p in "$WORK"/patches/*.patch; do
+# ---------- 1.5 内核补丁 ----------
+# patches/common/      : 任何模式都打（修的是源码自身缺陷，与 Droidspaces 无关）
+# patches/droidspaces/ : 仅 patched 模式打（Droidspaces 官方要求的 non-GKI 补丁）
+# baseline 保留「原配置 + common 修正」，用来单独验证工具链能否产出可启动镜像。
+apply_patches() {
+  local dir="$1" p
+  for p in "$dir"/*.patch; do
     [ -e "$p" ] || continue
     echo "  apply $(basename "$p")"
-    patch -d "$SRC" -p1 -s < "$p"
+    patch -d "$SRC" -p1 -s < "$p" || { echo "!! 补丁失败: $p"; exit 1; }
   done
-  echo "  补丁后校验:"
-  grep -c 'Droidspaces/LXC' "$SRC/kernel/cgroup.c" || true
-  grep -c 'no_dev_stats' "$SRC/net/netfilter/xt_qtaguid.c" || true
+}
+echo "--- 应用内核补丁 ---"
+apply_patches "$WORK/patches/common"
+if [ "$MODE" = "patched" ]; then
+  apply_patches "$WORK/patches/droidspaces"
 fi
+echo "  校验: cgroup 改动=$(grep -c 'Droidspaces/LXC' "$SRC/kernel/cgroup.c" 2>/dev/null || echo 0)" \
+     "dma_mmu_remap __initdata=$(grep -c 'dma_mmu_remap_num __initdata' "$SRC/arch/arm64/mm/mmu.c" 2>/dev/null || echo 0)"
 
 # ---------- 2. 工具链 ----------
 TCDIR="$WORK/tc"; mkdir -p "$TCDIR"
@@ -166,6 +171,18 @@ cp "$IMG" "$WORK/artifacts/Image.gz-dtb"
 cp "$WORK/config.baseline" "$WORK/artifacts/config.baseline"
 cp "$WORK/config.final" "$WORK/artifacts/config.final"
 cp "$WORK/section_mismatch.txt" "$WORK/artifacts/section_mismatch.txt" 2>/dev/null || true
+# 补丁清单（含 sha256），便于交付时溯源
+{
+  echo "# mode=$MODE  applied patches:"
+  for p in "$WORK"/patches/common/*.patch; do
+    [ -e "$p" ] && sha256sum "$p"
+  done
+  if [ "$MODE" = "patched" ]; then
+    for p in "$WORK"/patches/droidspaces/*.patch; do
+      [ -e "$p" ] && sha256sum "$p"
+    done
+  fi
+} > "$WORK/artifacts/PATCHES.txt"
 {
   echo "mode=$MODE"
   echo "source_commit=$SRC_SHA"

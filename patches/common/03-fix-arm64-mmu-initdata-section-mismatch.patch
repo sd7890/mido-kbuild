@@ -1,0 +1,68 @@
+Fix pre-existing section mismatch in arch/arm64/mm/mmu.c (this is NOT a Droidspaces feature)
+
+What modpost reports on this tree, with both GCC 4.9 and clang r353983c:
+
+  WARNING: vmlinux.o(.text+0x...): Section mismatch in reference from the
+  function alloc_init_pud.isra.12() to the variable
+  .init.data:dma_mmu_remap_num
+
+All 10 entries are the same single problem. The chain is:
+
+  alloc_init_pud()          .text   (deliberately not __init, see below)
+    -> dma_overlap()        __init, gets inlined into the caller
+      -> dma_mmu_remap_num  .init.data
+
+alloc_init_pud() cannot be made __init: __create_mapping() is marked __ref and
+is reached at runtime through create_mapping_late() (used by mark_rodata_ro()
+and the set_memory_* helpers). So the correct fix is on the data side.
+
+Vendor code puts dma_mmu_remap[] and dma_mmu_remap_num in .init.data while a
+runtime-reachable path reads them. Once free_initmem() runs, that memory can be
+handed out again, so this is a latent use-after-free, not just a cosmetic
+warning. Moving the two symbols to permanent data costs about 130 bytes and
+removes the warning class entirely, so the strict modpost check can stay
+enabled - no CONFIG_NO_ERROR_ON_MISMATCH needed.
+
+dma_overlap() also loses its __init, because a non-init caller reaching an
+.init.text function is the same class of bug once the compiler decides not to
+inline it (clang sometimes does not).
+
+Verified to apply against zeelog/android_kernel_xiaomi_mido @ cd837a5094e8.
+--- a/arch/arm64/mm/mmu.c
++++ b/arch/arm64/mm/mmu.c
+@@ -52,7 +52,7 @@
+ unsigned long empty_zero_page[PAGE_SIZE / sizeof(unsigned long)] __page_aligned_bss;
+ EXPORT_SYMBOL(empty_zero_page);
+ 
+-static bool __init dma_overlap(phys_addr_t start, phys_addr_t end);
++static bool dma_overlap(phys_addr_t start, phys_addr_t end);
+ 
+ #ifdef CONFIG_STRICT_MEMORY_RWX
+ static struct {
+@@ -412,9 +412,15 @@
+ 	unsigned long size;
+ };
+ 
+-static struct dma_contig_early_reserve dma_mmu_remap[MAX_CMA_AREAS] __initdata;
++/*
++ * 去掉 __initdata：dma_overlap() 会被内联进 alloc_init_pud()，而后者经
++ * __create_mapping()/create_mapping_late() 在运行期仍可达，读已释放的
++ * .init.data 属于 use-after-free。改为常驻数据（约 130 字节）即可消除
++ * modpost 报的 section mismatch，同时修掉这个潜在隐患。
++ */
++static struct dma_contig_early_reserve dma_mmu_remap[MAX_CMA_AREAS];
+ 
+-static int dma_mmu_remap_num __initdata;
++static int dma_mmu_remap_num;
+ 
+ void __init dma_contiguous_early_fixup(phys_addr_t base, unsigned long size)
+ {
+@@ -423,7 +429,7 @@
+ 	dma_mmu_remap_num++;
+ }
+ 
+-static bool __init dma_overlap(phys_addr_t start, phys_addr_t end)
++static bool dma_overlap(phys_addr_t start, phys_addr_t end)
+ {
+ 	int i;
+ 

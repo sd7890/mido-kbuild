@@ -40,11 +40,27 @@ enable CONFIG_OVERLAY_FS
 # 以下各项当前为 n。其中 VETH/BRIDGE/NETFILTER/NAT/iptables 主体已是 y，
 # 这里只补官方清单里还缺的几项。
 enable CONFIG_BRIDGE_NETFILTER      # 桥接流量必须过 netfilter，否则 NAT 模式不通
-enable CONFIG_NF_TABLES             # nftables，新版防火墙/容器工具依赖
 enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE  # NAT 模式下地址类型匹配
-enable CONFIG_IP6_NF_NAT            # 容器 IPv6 NAT（NAT66）
-enable CONFIG_NF_NAT_IPV6
 enable CONFIG_MACVLAN               # --net=macvlan 模式
+
+# --- IPv6 NAT（NAT66）--------------------------------------------
+# 三项缺一不可，只开前两项会得到一个"半开"状态：
+# 实测第一版产物漏了 MASQUERADE target，结果 check 仍报 ipv6_nat=0。
+#   NF_NAT_IPV6            : NAT 框架本体
+#   IP6_NF_NAT             : ip6tables 的 nat 表
+#   IP6_NF_TARGET_MASQUERADE: 实际做地址伪装的动作，由它 select NF_NAT_MASQUERADE_IPV6
+# 若不需要容器访问 IPv6 外网，删掉这三行可让内核再小一点；IPv4 NAT 不受影响。
+enable CONFIG_NF_NAT_IPV6
+enable CONFIG_IP6_NF_NAT
+enable CONFIG_IP6_NF_TARGET_MASQUERADE
+
+# --- 明确不启用 NF_TABLES ----------------------------------------
+# 官方清单里有 CONFIG_NF_TABLES，但第一版实测证明：只打开 NF_TABLES 本体时，
+# 所有 NFT_* 子选项（NFT_CT / NFT_NAT / NF_TABLES_IPV4 ...）在 olddefconfig
+# 后仍为 n，等于开了一个没有任何功能入口的空壳。
+# Droidspaces 的 NAT 走的是 iptables 传统路径（前面已确认 iptables/NAT 全为 y），
+# 用不到 nftables；为了让改动更小，这里索性不开。
+# 如确实需要 nft，需同时启用 NF_TABLES + NF_TABLES_INET/IPV4/IPV6 + 具体 NFT_* 表达式。
 
 # 关闭 ANDROID_PARANOID_NETWORK:
 # 该项要求进程必须属于 AID_INET(3003) 组才能创建 socket。容器内 root 的附加组

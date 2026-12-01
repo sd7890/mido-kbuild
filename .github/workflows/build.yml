@@ -1,0 +1,99 @@
+name: mido-kernel
+
+# 为 Xiaomi Redmi Note 4x (mido / MSM8953) 构建 3.18.140 内核，
+# 目标是补齐 Droidspaces 所需的 namespace / SYSVIPC 配置。
+# 源码不放在本仓库，CI 里按固定提交拉取公开树，保证可复现且不污染上游。
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "baseline = 原始配置（验证工具链与源码）; patched = 应用 Droidspaces 增量"
+        type: choice
+        options: [patched, baseline]
+        default: patched
+      commit:
+        description: "源码提交 (zeelog/android_kernel_xiaomi_mido, lineage-17.1)"
+        type: string
+        default: "cd837a5094e81435562799451ee5d42590de10b2"
+      toolchain:
+        description: "编译工具链"
+        type: choice
+        options: [gcc, clang]
+        default: gcc
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            python3 git curl xz-utils zip unzip cpio rsync
+
+      - name: Fix commit input to full sha
+        id: sha
+        run: |
+          # GitHub 的 fetch 只接受完整 40 位 sha，短 sha 会退化成分支头。
+          # 这里用 API 把短 sha 展开。
+          SHORT="${{ inputs.commit }}"
+          if [ ${#SHORT} -eq 40 ]; then
+            echo "full=$SHORT" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          FULL=$(git ls-remote https://github.com/zeelog/android_kernel_xiaomi_mido.git \
+                 | awk -v s="$SHORT" '$1 ~ "^"s {print $1; exit}')
+          if [ -z "$FULL" ]; then
+            echo "::warning::短 sha $SHORT 无法在远端 refs 中展开，将退回分支头"
+            FULL="$SHORT"
+          fi
+          echo "full=$FULL" >> "$GITHUB_OUTPUT"
+
+      - name: Build kernel
+        env:
+          MODE: ${{ inputs.mode }}
+          KCOMMIT: ${{ steps.sha.outputs.full }}
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          chmod +x scripts/build.sh
+          ./scripts/build.sh
+
+      - name: Show build summary
+        if: always()
+        run: |
+          echo "===== artifacts ====="
+          ls -l artifacts/ 2>/dev/null || true
+          cat artifacts/BUILDINFO.txt 2>/dev/null || true
+          echo "===== 基线配置 vs 设备实测配置 ====="
+          cat config_baseline_vs_device.txt 2>/dev/null | head -80 || true
+
+      - name: Upload kernel image
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: Image.gz-dtb-${{ inputs.mode }}-${{ inputs.toolchain }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload logs on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: buildlog-${{ inputs.mode }}-${{ inputs.toolchain }}
+          path: |
+            build.log
+            config.baseline
+            config_baseline_vs_device.txt
+          if-no-files-found: warn
+          retention-days: 7

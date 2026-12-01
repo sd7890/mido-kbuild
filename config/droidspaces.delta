@@ -1,0 +1,28 @@
+# Droidspaces 所需配置增量 —— 第一阶段（最小改动）
+#
+# 格式: <enable|disable|module> <CONFIG_选项>    # 注释
+# 原则: 只开启"容器能启动"所必需的项目，其余留待第二阶段。
+#
+# 依据:
+#   - droidspaces 官方 Documentation/Kernel-Configuration.md 的 "Which the check looks for" 表
+#   - 设备实测 /proc/config.gz 差异（见 ../reference/running_config.txt）
+#   - include/linux/sched.h:1519  CONFIG_SYSVIPC 会给 task_struct 增加 sysvsem/sysvshm 两个成员
+#     → 这是本次唯一会改变结构体布局的选项；本机零内核模块运行，故可接受（已在交付文档说明）
+
+# --- 容器能否启动（硬性要求）---
+enable CONFIG_SYSVIPC          # IPA/IPC 基础；同时是 IPC_NS 的依赖之一
+enable CONFIG_POSIX_MQUEUE     # POSIX 消息队列；IPC_NS 的另一依赖
+enable CONFIG_IPC_NS           # IPC namespace（droidspaces 探测项）
+enable CONFIG_PID_NS           # PID namespace（droidspaces 探测项）
+enable CONFIG_UTS_NS           # UTS namespace（droidspaces 探测项）
+
+# --- 基础设施 ---
+enable CONFIG_DEVTMPFS         # 容器内 /dev 与 --hw-access 硬件访问
+enable CONFIG_BRIDGE_NETFILTER # 桥接 NAT 需要；且原 .ko 因签名密钥变更已不可加载，故编译进内核
+
+# --- 明确不动的东西（保持原厂安全姿态）---
+# CONFIG_MODULES / MODVERSIONS / MODULE_SIG / MODULE_SIG_FORCE 全部保持原值 y，不关闭签名校验
+# CONFIG_ANDROID_PARANOID_NETWORK 保持 y（官方文档称关掉可让老内核容器联网，
+#   但这会削弱安卓侧的网络沙箱；先不动，若容器无外网再单独评估）
+# CONFIG_SELINUX 相关一律不动
+# CONFIG_USER_NS / MACVLAN / NF_TABLES / OVERLAY_FS 等留待第二阶段

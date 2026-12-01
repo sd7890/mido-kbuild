@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# 交叉编译 mido (Redmi Note 4x, MSM8953) 3.18.140 内核
+# 产物: out/arch/arm64/boot/Image.gz-dtb
+#
+# 环境变量:
+#   MODE=baseline|patched      baseline = 原始配置构建; patched = 应用 Droidspaces 增量
+#   KCOMMIT=<sha>              源码提交（固定，保证可复现）
+#   TOOLCHAIN=gcc|clang        默认 gcc（3.18 + GCC 4.9 是该平台最成熟组合）
+#   JOBS=<n>                   并行度，默认 nproc
+set -euo pipefail
+
+MODE="${MODE:-patched}"
+KCOMMIT="${KCOMMIT:-cd837a5094e81435562799451ee5d42590de10b2}"
+TOOLCHAIN="${TOOLCHAIN:-gcc}"
+JOBS="${JOBS:-$(nproc)}"
+REPO="${REPO:-https://github.com/zeelog/android_kernel_xiaomi_mido.git}"
+BRANCH="${BRANCH:-lineage-17.1}"
+DEFCONFIG="${DEFCONFIG:-mido_defconfig}"
+WORK="${WORK:-$PWD}"
+SRC="$WORK/kernel"
+OUT="$WORK/out"
+LOG="$WORK/build.log"
+
+mkdir -p "$OUT"
+exec > >(tee -a "$LOG") 2>&1
+echo "===== build start $(date -u +%FT%TZ) ====="
+echo "MODE=$MODE KCOMMIT=$KCOMMIT TOOLCHAIN=$TOOLCHAIN JOBS=$JOBS"
+
+# ---------- 1. 源码 ----------
+# 注意: 用完整 40 位 sha 才能 fetch 到指定提交；短 sha 会退化为分支头。
+if [ ! -d "$SRC/.git" ]; then
+  git init -q "$SRC"
+  git -C "$SRC" remote add origin "$REPO"
+fi
+echo "--- fetching source ---"
+if ! git -C "$SRC" fetch --depth 1 origin "$KCOMMIT"; then
+  echo "!! 无法按 sha 获取，退回分支 $BRANCH"; git -C "$SRC" fetch --depth 1 origin "$BRANCH"
+fi
+git -C "$SRC" checkout -q --force FETCH_HEAD
+SRC_SHA=$(git -C "$SRC" rev-parse HEAD)
+echo "source commit = $SRC_SHA"
+git -C "$SRC" log -1 --format='  %H%n  %ad%n  %s' --date=iso
+
+# ---------- 2. 工具链 ----------
+TCDIR="$WORK/tc"; mkdir -p "$TCDIR"
+GCC_ARCHIVE="https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/tags/android-10.0.0_r47.tar.gz"
+CLANG_ARCHIVE="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-10.0.0_r47/clang-r353983c.tar.gz"
+
+if [ ! -d "$TCDIR/gcc/bin" ]; then
+  echo "--- downloading gcc 4.9 (binutils/cross) ---"
+  curl -fsSL --retry 3 -o "$TCDIR/gcc.tar.gz" "$GCC_ARCHIVE"
+  mkdir -p "$TCDIR/gcc"; tar -xzf "$TCDIR/gcc.tar.gz" -C "$TCDIR/gcc"
+fi
+export PATH="$TCDIR/gcc/bin:$PATH"
+
+if [ "$TOOLCHAIN" = "clang" ] && [ ! -d "$TCDIR/clang/bin" ]; then
+  echo "--- downloading clang r353983c ---"
+  curl -fsSL --retry 3 -o "$TCDIR/clang.tar.gz" "$CLANG_ARCHIVE"
+  mkdir -p "$TCDIR/clang"; tar -xzf "$TCDIR/clang.tar.gz" -C "$TCDIR/clang"
+fi
+
+export ARCH=arm64
+export CROSS_COMPILE=aarch64-linux-android-
+if [ "$TOOLCHAIN" = "clang" ]; then
+  export PATH="$TCDIR/clang/bin:$PATH"
+  export CC=clang
+  export CLANG_TRIPLE=aarch64-linux-gnu-
+else
+  export CC="${CROSS_COMPILE}gcc"
+fi
+echo "--- toolchain ---"
+"$CC" --version | head -2
+${CROSS_COMPILE}ld --version | head -1
+
+# ---------- 3. defconfig ----------
+echo "--- make $DEFCONFIG ---"
+make -C "$SRC" O="$OUT" ARCH=arm64 "$DEFCONFIG"
+cp "$OUT/.config" "$WORK/config.baseline"
+
+# ---------- 4. 基线配置比对 ----------
+echo "--- 对比基线配置与设备实测运行配置 ---"
+REF="$WORK/reference/running_config.txt"
+if [ -f "$REF" ]; then
+  python3 "$WORK/scripts/compare_config.py" "$WORK/config.baseline" "$REF" \
+    | tee "$WORK/config_baseline_vs_device.txt"
+fi
+
+# ---------- 5. 应用增量 ----------
+if [ "$MODE" = "patched" ]; then
+  echo "--- 应用 Droidspaces 配置增量 ---"
+  while read -r action opt _; do
+    case "$action" in
+      enable)  "$SRC/scripts/config" --file "$OUT/.config" --enable  "${opt#CONFIG_}" ;;
+      disable) "$SRC/scripts/config" --file "$OUT/.config" --disable "${opt#CONFIG_}" ;;
+      module)  "$SRC/scripts/config" --file "$OUT/.config" --module  "${opt#CONFIG_}" ;;
+      ''|'#'*) : ;;
+      *) echo "跳过未知指令: $action $opt" ;;
+    esac
+  done < "$WORK/config/droidspaces.delta"
+  make -C "$SRC" O="$OUT" ARCH=arm64 olddefconfig
+fi
+cp "$OUT/.config" "$WORK/config.final"
+
+# ---------- 6. 编译 ----------
+export KBUILD_BUILD_USER="droidspaces"
+export KBUILD_BUILD_HOST="ci"
+export KBUILD_BUILD_TIMESTAMP="$(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+echo "--- 编译 Image.gz-dtb (-j$JOBS) ---"
+make -C "$SRC" O="$OUT" ARCH=arm64 -j"$JOBS" Image.gz-dtb
+
+# ---------- 7. 产物 ----------
+IMG="$OUT/arch/arm64/boot/Image.gz-dtb"
+ls -l "$IMG"
+mkdir -p "$WORK/artifacts"
+cp "$IMG" "$WORK/artifacts/Image.gz-dtb"
+cp "$WORK/config.baseline" "$WORK/artifacts/config.baseline"
+cp "$WORK/config.final" "$WORK/artifacts/config.final"
+{
+  echo "mode=$MODE"
+  echo "source_commit=$SRC_SHA"
+  echo "source_repo=$REPO"
+  echo "toolchain=$TOOLCHAIN"
+  echo "cc=$("$CC" --version | head -1)"
+  echo "ld=$(${CROSS_COMPILE}ld --version | head -1)"
+  echo "build_time_utc=$(date -u +%FT%TZ)"
+  echo "image_size=$(stat -c%s "$IMG")"
+} > "$WORK/artifacts/BUILDINFO.txt"
+( cd "$WORK/artifacts" && sha256sum Image.gz-dtb config.final config.baseline > SHA256SUMS.txt )
+cat "$WORK/artifacts/BUILDINFO.txt" "$WORK/artifacts/SHA256SUMS.txt"
+echo "--- 内核版本串（从镜像里提取）---"
+strings -a "$OUT/arch/arm64/boot/Image" 2>/dev/null | grep -m1 'Linux version' || true
+echo "===== build done $(date -u +%FT%TZ) ====="

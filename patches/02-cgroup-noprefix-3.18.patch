@@ -1,0 +1,30 @@
+Adapted from Droidspaces-OSS non-GKI patch 02
+  original: Documentation/resources/kernel-patches/non-GKI/02.fix_restore cgroup file prefix handling .patch
+  original target: kernel/cgroup/cgroup.c, cgroup_add_file(css, cgrp, cft)   [4.x+ layout]
+  this version target: kernel/cgroup.c, cgroup_add_file(cgrp, cft)           [3.18 layout]
+The logic is unchanged: when a cgroup v1 hierarchy is mounted with noprefix,
+also expose a symlink carrying the subsystem prefix, so LXC/Docker tooling inside
+the container can find both "tasks" and "memory.limit_in_bytes".
+Verified to apply against zeelog/android_kernel_xiaomi_mido @ cd837a5094e8.
+---
+--- a/kernel/cgroup.c
++++ b/kernel/cgroup.c
+@@ -3094,6 +3094,18 @@
+ 		return ret;
+ 	}
+ 
++	/* Droidspaces/LXC: 当层级以 noprefix 挂载时，额外提供带子系统前缀的别名，
++	 * 使容器内的 LXC/Docker 工具链既能看到 "tasks"，也能看到 "memory.limit_in_bytes"。
++	 * 改编自 Droidspaces 官方 non-GKI 补丁 02（原补丁针对 4.x 的
++	 * kernel/cgroup/cgroup.c 与 css 参数签名，此处按 3.18 的
++	 * cgroup_add_file(cgrp, cft) 结构改写，逻辑保持一致）。*/
++	if (cft->ss && (cgrp->root->flags & CGRP_ROOT_NOPREFIX) &&
++	    !(cft->flags & CFTYPE_NO_PREFIX)) {
++		snprintf(name, CGROUP_FILE_NAME_MAX, "%s.%s",
++			 cft->ss->name, cft->name);
++		kernfs_create_link(cgrp->kn, name, kn);
++	}
++
+ 	if (cft->seq_show == cgroup_populated_show)
+ 		cgrp->populated_kn = kn;
+ 	return 0;

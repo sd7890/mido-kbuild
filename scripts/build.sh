@@ -45,6 +45,21 @@ SRC_SHA=$(git -C "$SRC" rev-parse HEAD)
 echo "source commit = $SRC_SHA"
 git -C "$SRC" log -1 --format='  %H%n  %ad%n  %s' --date=iso
 
+# ---------- 1.5 内核补丁（仅 patched 模式）----------
+# baseline 保持源码原样，用来单独验证「工具链 + 源码」能否产出可启动镜像；
+# 补丁只在 patched 模式叠加，便于出问题时二分定位。
+if [ "$MODE" = "patched" ]; then
+  echo "--- 应用内核补丁 ---"
+  for p in "$WORK"/patches/*.patch; do
+    [ -e "$p" ] || continue
+    echo "  apply $(basename "$p")"
+    patch -d "$SRC" -p1 -s < "$p"
+  done
+  echo "  补丁后校验:"
+  grep -c 'Droidspaces/LXC' "$SRC/kernel/cgroup.c" || true
+  grep -c 'no_dev_stats' "$SRC/net/netfilter/xt_qtaguid.c" || true
+fi
+
 # ---------- 2. 工具链 ----------
 TCDIR="$WORK/tc"; mkdir -p "$TCDIR"
 GCC_ARCHIVE="https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/tags/android-10.0.0_r47.tar.gz"

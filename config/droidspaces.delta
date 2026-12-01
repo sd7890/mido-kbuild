@@ -1,28 +1,70 @@
-# Droidspaces 所需配置增量 —— 第一阶段（最小改动）
+# Droidspaces 所需配置增量
 #
-# 格式: <enable|disable|module> <CONFIG_选项>    # 注释
-# 原则: 只开启"容器能启动"所必需的项目，其余留待第二阶段。
-#
+# 格式: <enable|disable|module> <CONFIG_选项>
 # 依据:
-#   - droidspaces 官方 Documentation/Kernel-Configuration.md 的 "Which the check looks for" 表
-#   - 设备实测 /proc/config.gz 差异（见 ../reference/running_config.txt）
-#   - include/linux/sched.h:1519  CONFIG_SYSVIPC 会给 task_struct 增加 sysvsem/sysvshm 两个成员
-#     → 这是本次唯一会改变结构体布局的选项；本机零内核模块运行，故可接受（已在交付文档说明）
+#   1. Droidspaces 官方 Documentation/Kernel-Configuration.md
+#      "Non-GKI kernels (3.18 to 4.19) / Step 1: The required options" 全表
+#   2. 设备实测 /proc/config.gz（见 ../reference/running_config.txt）逐项核对
+#
+# 官方清单共 65 项，设备现状: 42 项已 =y（本文件不重复），
+# 15 项需打开，1 项需关闭，7 项在 3.18 的 Kconfig 中根本不存在（代次限制，非配置问题）。
+# 本文件只写"需要改动"的部分，未列出的保持设备原值。
 
-# --- 容器能否启动（硬性要求）---
-enable CONFIG_SYSVIPC          # IPA/IPC 基础；同时是 IPC_NS 的依赖之一
-enable CONFIG_POSIX_MQUEUE     # POSIX 消息队列；IPC_NS 的另一依赖
-enable CONFIG_IPC_NS           # IPC namespace（droidspaces 探测项）
-enable CONFIG_PID_NS           # PID namespace（droidspaces 探测项）
-enable CONFIG_UTS_NS           # UTS namespace（droidspaces 探测项）
+# === 第 1 组：容器能启动（硬性要求）===============================
+# 这四项缺失时 /proc/self/ns/ 里连 pid/ipc/uts 目录都不会出现，容器无法创建。
+# 风险说明: CONFIG_SYSVIPC 会给 task_struct 增加 sysv_sem/sysv_shm 两个成员
+# （include/linux/sched.h:1519），这是本次唯一改变结构体布局的选项。
+# 本机当前零内核模块运行（/proc/modules 为空，Wi-Fi 等全部内建），
+# 因此不存在"厂商 .ko 因结构体偏移变化而加载失败"的问题。
+enable CONFIG_SYSVIPC
+enable CONFIG_POSIX_MQUEUE
+enable CONFIG_PID_NS
+enable CONFIG_UTS_NS
+# IPC_NS 是隐藏符号（依赖 SYSVIPC || POSIX_MQUEUE），由 olddefconfig 自动带出；
+# 这里显式写出以便审阅。
+enable CONFIG_IPC_NS
 
-# --- 基础设施 ---
-enable CONFIG_DEVTMPFS         # 容器内 /dev 与 --hw-access 硬件访问
-enable CONFIG_BRIDGE_NETFILTER # 桥接 NAT 需要；且原 .ko 因签名密钥变更已不可加载，故编译进内核
+# === 第 2 组：cgroup 基础（LXC/Droidspaces 运行所需）==============
+# CGROUP_DEVICE: 容器内 /dev 白名单控制
+# CGROUP_NET_PRIO: 网络优先级，LXC 挂载 cgroup 时会创建该子系统
+enable CONFIG_CGROUP_DEVICE
+enable CONFIG_CGROUP_NET_PRIO
 
-# --- 明确不动的东西（保持原厂安全姿态）---
-# CONFIG_MODULES / MODVERSIONS / MODULE_SIG / MODULE_SIG_FORCE 全部保持原值 y，不关闭签名校验
-# CONFIG_ANDROID_PARANOID_NETWORK 保持 y（官方文档称关掉可让老内核容器联网，
-#   但这会削弱安卓侧的网络沙箱；先不动，若容器无外网再单独评估）
+# === 第 3 组：设备节点与文件系统 ==================================
+# DEVTMPFS: 容器内 /dev 自动生成(缺它只能靠 --hw-access 手工绑，且容器内设备不全)
+# OVERLAY_FS: volatile(不落盘)模式的必需项
+enable CONFIG_DEVTMPFS
+enable CONFIG_OVERLAY_FS
+
+# === 第 4 组：容器网络 ============================================
+# 以下各项当前为 n。其中 VETH/BRIDGE/NETFILTER/NAT/iptables 主体已是 y，
+# 这里只补官方清单里还缺的几项。
+enable CONFIG_BRIDGE_NETFILTER      # 桥接流量必须过 netfilter，否则 NAT 模式不通
+enable CONFIG_NF_TABLES             # nftables，新版防火墙/容器工具依赖
+enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE  # NAT 模式下地址类型匹配
+enable CONFIG_IP6_NF_NAT            # 容器 IPv6 NAT（NAT66）
+enable CONFIG_NF_NAT_IPV6
+enable CONFIG_MACVLAN               # --net=macvlan 模式
+
+# 关闭 ANDROID_PARANOID_NETWORK:
+# 该项要求进程必须属于 AID_INET(3003) 组才能创建 socket。容器内 root 的附加组
+# 不落在该组，结果是容器里完全没有网络（官方文档明确: "Disable this on older
+# kernels to make internet work"）。
+# 取舍: 关掉后，安卓侧"未申请 INTERNET 权限的 App"理论上也能开 socket。
+# 这是官方为老内核指定的做法，且是本文件里唯一触及安卓侧安全姿态的一项，
+# 单独列出以便随时用一次重编译回退。
+disable CONFIG_ANDROID_PARANOID_NETWORK
+
+# === 第 5 组：容器内跑 Docker / 沙箱 ==============================
+# USER_NS 官方标注为 "Fix for docker unsafe procfs error"。
+# 注意: 这会打开非特权用户命名空间，扩大本地提权攻击面；在已 root 的机器上
+# 是既有取舍的一部分。若不需要在容器内跑 Docker，可删掉这一行重编译。
+enable CONFIG_USER_NS
+
+# === 明确不动的东西 ==============================================
+# CONFIG_MODULES / MODVERSIONS / MODULE_SIG / MODULE_SIG_FORCE 保持原值 y
+#   （不关闭模块签名校验，不掩盖兼容问题）
 # CONFIG_SELINUX 相关一律不动
-# CONFIG_USER_NS / MACVLAN / NF_TABLES / OVERLAY_FS 等留待第二阶段
+# CGROUP_PIDS / CGROUP_NS / NF_NAT_REDIRECT / FW_LOADER_COMPRESS /
+#   NF_CONNTRACK_NETLINK 在 3.18 内核中不存在（分别于 4.3/4.6/4.4/4.9/4.4 引入），
+#   因此 --pids-limit 无法支持，这是内核代次限制，不是配置疏漏。

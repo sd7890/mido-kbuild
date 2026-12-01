@@ -44,14 +44,21 @@ git -C "$SRC" log -1 --format='  %H%n  %ad%n  %s' --date=iso
 # ---------- 2. 工具链 ----------
 TCDIR="$WORK/tc"; mkdir -p "$TCDIR"
 GCC_ARCHIVE="https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/tags/android-10.0.0_r47.tar.gz"
+# 内核开了 CONFIG_COMPAT，arch/arm64/Makefile 强制要求 32 位交叉编译器
+ARM_ARCHIVE="https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9/+archive/refs/tags/android-10.0.0_r47.tar.gz"
 CLANG_ARCHIVE="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-10.0.0_r47/clang-r353983c.tar.gz"
 
 if [ ! -d "$TCDIR/gcc/bin" ]; then
-  echo "--- downloading gcc 4.9 (binutils/cross) ---"
+  echo "--- downloading gcc 4.9 aarch64 (64 位交叉) ---"
   curl -fsSL --retry 3 -o "$TCDIR/gcc.tar.gz" "$GCC_ARCHIVE"
   mkdir -p "$TCDIR/gcc"; tar -xzf "$TCDIR/gcc.tar.gz" -C "$TCDIR/gcc"
 fi
-export PATH="$TCDIR/gcc/bin:$PATH"
+if [ ! -d "$TCDIR/arm/bin" ]; then
+  echo "--- downloading gcc 4.9 arm (32 位兼容 vDSO 用) ---"
+  curl -fsSL --retry 3 -o "$TCDIR/arm.tar.gz" "$ARM_ARCHIVE"
+  mkdir -p "$TCDIR/arm"; tar -xzf "$TCDIR/arm.tar.gz" -C "$TCDIR/arm"
+fi
+export PATH="$TCDIR/gcc/bin:$TCDIR/arm/bin:$PATH"
 
 if [ "$TOOLCHAIN" = "clang" ] && [ ! -d "$TCDIR/clang/bin" ]; then
   echo "--- downloading clang r353983c ---"
@@ -61,6 +68,7 @@ fi
 
 export ARCH=arm64
 export CROSS_COMPILE=aarch64-linux-android-
+export CROSS_COMPILE_ARM32=arm-linux-androideabi-
 if [ "$TOOLCHAIN" = "clang" ]; then
   export PATH="$TCDIR/clang/bin:$PATH"
   export CC=clang
@@ -85,9 +93,8 @@ if [ -f "$REF" ]; then
     | tee "$WORK/config_baseline_vs_device.txt"
 fi
 
-# ---------- 5. 应用增量 ----------
-if [ "$MODE" = "patched" ]; then
-  echo "--- 应用 Droidspaces 配置增量 ---"
+apply_delta() {
+  local file="$1" action opt
   while read -r action opt _; do
     case "$action" in
       enable)  "$SRC/scripts/config" --file "$OUT/.config" --enable  "${opt#CONFIG_}" ;;
@@ -96,7 +103,21 @@ if [ "$MODE" = "patched" ]; then
       ''|'#'*) : ;;
       *) echo "跳过未知指令: $action $opt" ;;
     esac
-  done < "$WORK/config/droidspaces.delta"
+  done < "$file"
+}
+
+# ---------- 5. 应用增量 ----------
+# 5a. 与设备原内核对齐（两种模式都做），让配置尽量逼近设备实测状态
+if [ -f "$WORK/config/match_device.delta" ]; then
+  echo "--- 应用「对齐设备原内核」增量 ---"
+  apply_delta "$WORK/config/match_device.delta"
+  make -C "$SRC" O="$OUT" ARCH=arm64 olddefconfig
+fi
+
+# 5b. Droidspaces 功能增量（仅 patched 模式）
+if [ "$MODE" = "patched" ]; then
+  echo "--- 应用 Droidspaces 配置增量 ---"
+  apply_delta "$WORK/config/droidspaces.delta"
   make -C "$SRC" O="$OUT" ARCH=arm64 olddefconfig
 fi
 cp "$OUT/.config" "$WORK/config.final"

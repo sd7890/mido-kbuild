@@ -1,0 +1,10 @@
+# 让构建出来的配置尽量逼近设备原内核（baseline 与 patched 两种模式都会应用）
+#
+# 依据: 2026-12-01 首次 baseline 构建的实测结果 ——
+#   用 mido_defconfig 生成的 .config 与设备 /proc/config.gz 比对 3881 项，
+#   3880 项一致(100.0%)，唯一差异是下面这一项：
+#     参考(设备)=ABSENT   新(源码树)=y
+#   说明设备原内核所在的源码树里根本没有这个特性（私有分支少了一段 mido 定制代码）。
+#   关掉它可以让我们的配置与设备原内核逐项相同。
+
+disable CONFIG_BOEFFLA_WL_BLOCKER
